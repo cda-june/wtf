@@ -8,9 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"unicode"
 
 	"github.com/creack/pty"
 	"github.com/rivo/tview"
@@ -213,9 +216,70 @@ func (widget *Widget) content() (string, string, bool) {
 	if ansiTitle == defaultTitle {
 		ansiTitle = tview.TranslateANSI(tview.Escape(widget.String()))
 	}
-	ansiResult := tview.TranslateANSI(tview.Escape(result))
+	ansiResult := renderOSC8(result)
 
 	return ansiTitle, ansiResult, false
+}
+
+// osc8Re matches a standard OSC 8 hyperlink:
+//
+//	ESC ] 8 ; <params> ; <URI> (BEL | ST) <text> ESC ] 8 ; ; (BEL | ST)
+//
+// where ST is "ESC \" and BEL is 0x07. Group 1 is the URI, group 2 the
+// visible link text.
+var osc8Re = regexp.MustCompile(`\x1b\]8;[^;]*;([^\x07\x1b]*)(?:\x07|\x1b\\)([\s\S]*?)\x1b\]8;;(?:\x07|\x1b\\)`)
+
+// renderOSC8 converts inbound OSC 8 hyperlinks in raw command output into
+// tview's native [:::url]text[:::-] hyperlink tags, while leaving all other
+// content to the existing Escape/TranslateANSI pipeline.
+//
+// Ordering matters: OSC 8 must be extracted BEFORE TranslateANSI (which
+// silently drops it), and the tview tag must be emitted AFTER Escape (which
+// would otherwise neutralise the brackets). We bridge the two phases with a
+// NUL-delimited placeholder that survives both Escape and TranslateANSI.
+func renderOSC8(raw string) string {
+	type link struct {
+		uri  string
+		text string
+	}
+	var links []link
+
+	stripped := osc8Re.ReplaceAllStringFunc(raw, func(match string) string {
+		sub := osc8Re.FindStringSubmatch(match)
+		idx := len(links)
+		links = append(links, link{uri: sub[1], text: sub[2]})
+		return "\x00" + strconv.Itoa(idx) + "\x00"
+	})
+
+	out := tview.TranslateANSI(tview.Escape(stripped))
+
+	for i, l := range links {
+		placeholder := "\x00" + strconv.Itoa(i) + "\x00"
+		var replacement string
+		if validHyperlinkURI(l.uri) {
+			replacement = "[:::" + l.uri + "]" + tview.TranslateANSI(tview.Escape(l.text)) + "[:::-]"
+		} else {
+			replacement = tview.TranslateANSI(tview.Escape(l.text))
+		}
+		out = strings.Replace(out, placeholder, replacement, 1)
+	}
+
+	return out
+}
+
+// validHyperlinkURI reports whether uri is safe to embed in a tview [:::url]
+// tag: non-empty, ASCII-only, and free of '[' or ']' (tview's tag parser
+// cannot represent those). Anything else falls back to plain display text.
+func validHyperlinkURI(uri string) bool {
+	if uri == "" {
+		return false
+	}
+	for _, r := range uri {
+		if r < 0x20 || r > unicode.MaxASCII || r == '[' || r == ']' {
+			return false
+		}
+	}
+	return true
 }
 
 func (widget *Widget) resetBuffer() {
